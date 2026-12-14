@@ -1,0 +1,256 @@
+name: Build LIGHT TABLE Native (Windows x64)
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+    paths:
+      - "light-table-native/**"
+      - ".github/workflows/build-light-table-native.yml"
+  pull_request:
+    paths:
+      - "light-table-native/**"
+      - ".github/workflows/build-light-table-native.yml"
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "同时创建/更新 GitHub Release (light-table-native-v2.0.0)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  build-windows:
+    name: Windows x64 Native GPU Build
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "light-table-native -> target"
+          save-if: "true"
+
+      - name: Compile LightTable.exe (Release LTO)
+        working-directory: light-table-native
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $logFile = Join-Path $env:RUNNER_TEMP 'cargo-build.log'
+          cargo build --release --color never *>&1 | Tee-Object -FilePath $logFile
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            $bodyFile = Join-Path $env:RUNNER_TEMP 'comment.md'
+            Get-Content $logFile | Where-Object { $_ -match 'error|warning: unused|-->|^\s*\d* *\|' } | Select-Object -First 150 | Set-Content -Encoding UTF8 $bodyFile
+            gh api "repos/${{ github.repository }}/commits/${{ github.sha }}/comments" -F "body=@$bodyFile" | Out-Null
+            exit $code
+          }
+
+      - name: Read Version from Cargo.toml
+        id: ver
+        shell: pwsh
+        run: |
+          $toml = Get-Content 'light-table-native\Cargo.toml' -Raw
+          if ($toml -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $v = $Matches[1]
+          } else {
+            throw "Could not parse version from light-table-native/Cargo.toml"
+          }
+          Write-Host "Detected version: $v"
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Fetch latest libmpv-2.dll (x86_64), Sign Binaries & Assemble Packages
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_VERSION: ${{ steps.ver.outputs.version }}
+          CODESIGN_PFX_BASE64: ${{ secrets.CODESIGN_PFX_BASE64 }}
+          CODESIGN_PFX_PASSWORD: ${{ secrets.CODESIGN_PFX_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:APP_VERSION
+          $stage = Join-Path $env:RUNNER_TEMP 'LightTable-Native'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          $exePath = Join-Path $stage 'LightTable.exe'
+          Copy-Item 'light-table-native\target\release\LightTable.exe' -Destination $exePath
+
+          # Prepare code signing certificate (Caspian) if configured in Secrets
+          $signTool = ""
+          $pfxPath = ""
+          if (-not [string]::IsNullOrWhiteSpace($env:CODESIGN_PFX_BASE64)) {
+            $signToolItem = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' -ErrorAction SilentlyContinue |
+              Sort-Object FullName -Descending | Select-Object -First 1
+            if ($signToolItem) {
+              $signTool = $signToolItem.FullName
+              $pfxPath = Join-Path $env:RUNNER_TEMP 'caspian-codesign.pfx'
+              [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:CODESIGN_PFX_BASE64))
+              Write-Host "Using signtool: $signTool"
+            } else {
+              Write-Warning "signtool.exe not found on runner; skipping code signing."
+            }
+          }
+
+          try {
+            if ($signTool -and $pfxPath) {
+              $signed = $false
+              foreach ($ts in @('http://timestamp.digicert.com', 'http://timestamp.sectigo.com')) {
+                & $signTool sign /fd SHA256 /f $pfxPath /p $env:CODESIGN_PFX_PASSWORD /tr $ts /td SHA256 /d "LIGHT TABLE v$ver" $exePath
+                if ($LASTEXITCODE -eq 0) { $signed = $true; break }
+              }
+              if (-not $signed) {
+                & $signTool sign /fd SHA256 /f $pfxPath /p $env:CODESIGN_PFX_PASSWORD /d "LIGHT TABLE v$ver" $exePath
+                if ($LASTEXITCODE -ne 0) { throw "Failed to sign LightTable.exe" }
+              }
+            }
+
+            Write-Host "Querying latest zhongfly/mpv-winbuild release for libmpv-2.dll..."
+            $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/zhongfly/mpv-winbuild/releases/latest' -Headers @{
+              Authorization = "Bearer $env:GH_TOKEN"
+              'User-Agent'  = 'light-table-builder'
+            }
+            $asset = $rel.assets | Where-Object { $_.name -match '^mpv-dev-lgpl-x86_64-\d{8}-git-[0-9a-f]+\.7z$' } | Select-Object -First 1
+            if (-not $asset) {
+              $asset = $rel.assets | Where-Object { $_.name -match '^mpv-dev-x86_64-\d{8}-git-[0-9a-f]+\.7z$' } | Select-Object -First 1
+            }
+            if (-not $asset) {
+              throw "Could not find mpv-dev x86_64 archive in latest mpv-winbuild release"
+            }
+
+            $archivePath = Join-Path $env:RUNNER_TEMP $asset.name
+            Write-Host "Downloading $($asset.name) ($([math]::Round($asset.size / 1MB, 1)) MB)..."
+            Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archivePath
+
+            $extractDir = Join-Path $env:RUNNER_TEMP 'mpv-extract'
+            7z x $archivePath "-o$extractDir" -y | Out-Null
+
+            $dll = Get-ChildItem -Path $extractDir -Recurse -Filter 'libmpv-2.dll' | Select-Object -First 1
+            if (-not $dll) {
+              throw "libmpv-2.dll not found inside archive"
+            }
+            Copy-Item $dll.FullName -Destination (Join-Path $stage 'libmpv-2.dll')
+
+            @"
+          LIGHT TABLE v$ver (Native GPU Edition) — Published by Caspian
+          =============================================================
+          直接双击 LightTable.exe 运行（无需安装，libmpv-2.dll 需保持同目录）。
+
+          操作与快捷键：
+          - 空格：播放 / 暂停
+          - ← / →：逐帧前进 / 后退（按住 Shift 跳 10 帧）
+          - 鼠标滚轮 / ↑↓ / M：界面任意处放大缩小音量 / 静音切换
+          - 左键横向拖动画面：快进 / 快退（拖拽幅度越大速度越快；按住 Shift 逐帧精细微调）
+          - Ctrl + 滚轮 / 双击画面 / 数字 1~4 / 0：光标处缩放 / 1x~4x 定倍 / 复位
+          - 中键拖动（或 Alt+左键）：平移放大后的画面
+          - 顶栏「双屏对比」：循环切换 A/B 卷帘擦除、双屏并排、透明度叠化
+          - F / F11 / 顶栏与底栏全屏按钮 / Esc：沉浸全屏（鼠标移至底部自动呼出控制台）/ 退出全屏
+          "@ | Set-Content -Encoding UTF8 (Join-Path $stage '使用说明.txt')
+
+            $zipOut = Join-Path $PWD "LightTable_v${ver}_Native_Portable.zip"
+            Compress-Archive -Path "$stage\*" -DestinationPath $zipOut -Force
+
+            $setupOut = Join-Path $PWD "LightTable_v${ver}_Setup.exe"
+            $setupLog = Join-Path $env:RUNNER_TEMP 'setup-build.log'
+            & .\light-table-native\installer\make_setup.ps1 `
+              -StageDir $stage `
+              -OutputExe $setupOut `
+              -Version $ver `
+              -SignTool $signTool `
+              -CertPfx $pfxPath `
+              -CertPassword $env:CODESIGN_PFX_PASSWORD *>&1 | Tee-Object -FilePath $setupLog
+            if ($LASTEXITCODE -ne 0) {
+              gh api "repos/${{ github.repository }}/commits/${{ github.sha }}/comments" -F "body=@$setupLog" | Out-Null
+              throw "Failed to build LightTable_v${ver}_Setup.exe"
+            }
+
+            if ($signTool -and $pfxPath) {
+              foreach ($f in @($exePath, $setupOut)) {
+                $sig = Get-AuthenticodeSignature $f
+                Write-Host "Signature [$f] -> Subject: $($sig.SignerCertificate.Subject) | Algo: $($sig.SignerCertificate.SignatureAlgorithm.FriendlyName)"
+                if (-not $sig.SignerCertificate -or ($sig.SignerCertificate.Subject -notmatch 'CN=Caspian')) {
+                  throw "Authenticode signature missing or invalid subject on $f"
+                }
+              }
+            }
+
+            Get-ChildItem $stage | Format-Table Name, Length -AutoSize
+            Get-Item $zipOut, $setupOut | Format-Table Name, Length -AutoSize
+          }
+          finally {
+            if ($pfxPath -and (Test-Path $pfxPath)) {
+              Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+      - name: Upload Installer Exe Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LightTable_v${{ steps.ver.outputs.version }}_Setup
+          path: LightTable_v${{ steps.ver.outputs.version }}_Setup.exe
+          retention-days: 30
+
+      - name: Upload Portable Zip Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LightTable_v${{ steps.ver.outputs.version }}_Native_Portable
+          path: LightTable_v${{ steps.ver.outputs.version }}_Native_Portable.zip
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true) }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASES_REPO_TOKEN: ${{ secrets.RELEASES_REPO_TOKEN }}
+          APP_VERSION: ${{ steps.ver.outputs.version }}
+        shell: pwsh
+        run: |
+          $ver = $env:APP_VERSION
+          $tag = "light-table-native-v$ver"
+          $setupFile = "LightTable_v${ver}_Setup.exe"
+          $zipFile = "LightTable_v${ver}_Native_Portable.zip"
+          $notes = @"
+          ### LIGHT TABLE v$ver (Native GPU) — Signed by Caspian
+          Rust + egui/glow (OpenGL) + 进程内 libmpv Render API 单画布原生桌面版。所有可执行文件均由 **Caspian** 证书签名（SHA-256 + 时间戳）。
+
+          - **$setupFile（推荐单文件安装版）**：内置 **Caspian 信任证书**（安装时自动导入，首次点击一次确认，后续所有更新和 Caspian 签名工具均显示「已验证发布者: Caspian」）；默认装到当前用户目录免 UAC；安装前自动关闭旧进程并深度清理旧版文件、残留缓存与失效注册表。
+          - **$zipFile（绿色便携版）**：解压后保持 LightTable.exe 与 libmpv-2.dll 同目录即可双击运行。
+          "@
+          $exists = gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $setupFile $zipFile --clobber
+            gh release edit $tag --title "LIGHT TABLE v$ver (Native GPU)" --notes $notes
+          } else {
+            gh release create $tag $setupFile $zipFile `
+              --title "LIGHT TABLE v$ver (Native GPU)" `
+              --notes $notes
+          }
+
+          if (-not [string]::IsNullOrWhiteSpace($env:RELEASES_REPO_TOKEN)) {
+            Write-Host "Syncing release $tag to public repo daily233/light-table-releases..."
+            $env:GH_TOKEN = $env:RELEASES_REPO_TOKEN
+            $pubRepo = "daily233/light-table-releases"
+            $pubExists = gh release view $tag -R $pubRepo 2>$null
+            if ($LASTEXITCODE -eq 0) {
+              gh release upload $tag $setupFile $zipFile -R $pubRepo --clobber
+              gh release edit $tag -R $pubRepo --title "LIGHT TABLE v$ver (Native GPU)" --notes $notes
+            } else {
+              gh release create $tag $setupFile $zipFile -R $pubRepo `
+                --title "LIGHT TABLE v$ver (Native GPU)" `
+                --notes $notes
+            }
+          } else {
+            Write-Host "RELEASES_REPO_TOKEN not set; skipping public release mirror."
+          }
