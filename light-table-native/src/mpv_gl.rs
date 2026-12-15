@@ -606,12 +606,31 @@ impl GlMpvPlayer {
     pub fn render_if_needed(&mut self, gl: &glow::Context, pixelated: bool, max_w: u32, max_h: u32) {
         let raw_w = self.meta.width.max(320);
         let raw_h = self.meta.height.max(180);
-        // Align dynamic window target up to 64px buckets so window-edge dragging doesn't spam FBO reallocs,
-        // while capping at the video's native resolution (and >= 320x180).
-        let bucket_w = ((max_w.max(320) + 63) / 64) * 64;
-        let bucket_h = ((max_h.max(180) + 63) / 64) * 64;
-        let target_w = raw_w.min(bucket_w).max(320.min(raw_w));
-        let target_h = raw_h.min(bucket_h).max(180.min(raw_h));
+        // Compute a single uniform scale so the FBO ALWAYS matches the video's exact aspect ratio
+        // (eliminating stretching and internal mpv letterboxing black bars).
+        let scale = ((max_w.max(320) as f64 / raw_w as f64)
+            .min(max_h.max(180) as f64 / raw_h as f64))
+        .clamp(0.1, 1.0);
+        let desired_w = ((raw_w as f64 * scale).round() as u32).clamp(320.min(raw_w), raw_w);
+        let desired_h = (((desired_w as f64) * (raw_h as f64) / (raw_w as f64)).round() as u32)
+            .clamp(180.min(raw_h), raw_h);
+
+        let cur_aspect_mismatch = self.tex_size.0 == 0
+            || self.tex_size.1 == 0
+            || ((self.tex_size.0 as f64 / self.tex_size.1 as f64)
+                - (raw_w as f64 / raw_h as f64))
+                .abs()
+                > 0.01;
+        let width_diff = (desired_w as i32 - self.tex_size.0 as i32).abs();
+        let (target_w, target_h) = if cur_aspect_mismatch
+            || width_diff >= 48
+            || (desired_w == raw_w && self.tex_size.0 != raw_w)
+        {
+            (desired_w, desired_h)
+        } else {
+            self.tex_size
+        };
+
         let prev_size = self.tex_size;
         self.resize_fbo(gl, target_w, target_h, pixelated);
         let resized = self.tex_size != prev_size;

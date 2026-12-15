@@ -30,6 +30,13 @@ const FPS_OPTIONS: &[f64] = &[12.0, 15.0, 23.976, 24.0, 25.0, 29.97, 30.0, 50.0,
 
 const CHANGELOG_ENTRIES: &[(&str, &[&str])] = &[
     (
+        "v2.4.4",
+        &[
+            "修复动态 FBO 宽高独立对齐导致视频画面轻微拉伸与内部黑边的 bug，改为严格按视频原片宽高比等比缩放",
+            "移除非全屏/最大化状态下画布上下多余的 28px 黑边留白，最大化时画面撑满整个可用画布",
+        ],
+    ),
+    (
         "v2.4.3",
         &[
             "修复全屏模式会被 Windows 任务栏或 MyDock 栏挡住的问题（全屏启用 HWND_TOPMOST 置顶覆盖，退出全屏自动恢复正常层级）",
@@ -3879,13 +3886,9 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
         });
     }
 
-    fn compute_gate_rect(stage_rect: Rect, aspect: f32, fullscreen: bool) -> Rect {
+    fn compute_gate_rect(stage_rect: Rect, aspect: f32, _fullscreen: bool) -> Rect {
         let avail_w = stage_rect.width().max(120.0);
-        let avail_h = if fullscreen {
-            stage_rect.height().max(90.0)
-        } else {
-            (stage_rect.height() - 28.0).max(90.0)
-        };
+        let avail_h = stage_rect.height().max(90.0);
         let mut w = avail_w.min(avail_h * aspect);
         let mut h = w / aspect;
         if h > avail_h {
