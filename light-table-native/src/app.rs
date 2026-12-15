@@ -30,6 +30,12 @@ const FPS_OPTIONS: &[f64] = &[12.0, 15.0, 23.976, 24.0, 25.0, 29.97, 30.0, 50.0,
 
 const CHANGELOG_ENTRIES: &[(&str, &[&str])] = &[
     (
+        "v2.4.7",
+        &[
+            "进度条、音频条、波形、胶片和画布拖动时精确预览当前帧，合并连续定位请求，按住不动或松手时不重复解码",
+        ],
+    ),
+    (
         "v2.4.6",
         &[
             "进度条即时跟随指针，松手精确定位，画布黑边也可拖动，时间码旁显示总时长",
@@ -1217,19 +1223,19 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
         }
     }
 
-    fn seek_frame(&mut self, target_frame: usize) {
-        self.seek_frame_mode(target_frame, true);
+    fn scrub_to_frame(&mut self, target: usize) {
+        // Every scrub request is exact, including the last pointer sample on release.
+        if target != self.index {
+            self.seek_frame(target);
+        }
     }
 
-    fn seek_frame_mode(&mut self, target_frame: usize, exact: bool) {
+    fn seek_frame(&mut self, target_frame: usize) {
         let total = self.frame_count();
         if total == 0 {
             return;
         }
         let next = target_frame.min(total - 1);
-        if next == self.index && !exact {
-            return;
-        }
         self.index = next;
         if self
             .active_entry()
@@ -1239,11 +1245,11 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
             let secs = next as f64 / self.fps.max(1.0);
             self.suppress_mpv_time_until = Instant::now() + Duration::from_millis(140);
             if let Some(mpv) = &mut self.mpv_main {
-                mpv.seek_seconds_mode(secs, exact);
+                mpv.seek_seconds(secs);
             }
         }
         if self.compare_sync && self.compare_mode != CompareMode::Off {
-            self.sync_compare_mode(next, exact);
+            self.sync_compare_to_frame(next);
         }
     }
 
@@ -1283,10 +1289,6 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
     }
 
     fn sync_compare_to_frame(&mut self, target_frame: usize) {
-        self.sync_compare_mode(target_frame, true);
-    }
-
-    fn sync_compare_mode(&mut self, target_frame: usize, exact: bool) {
         let Some(cid) = self.compare_id else {
             return;
         };
@@ -1302,7 +1304,7 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
         self.compare_index = clamped;
         if ckind.is_mpv_backed() {
             if let Some(cmp) = &mut self.mpv_compare {
-                cmp.seek_seconds_mode(clamped as f64 / cfps, exact);
+                cmp.seek_seconds(clamped as f64 / cfps);
             }
         }
     }
@@ -2632,7 +2634,7 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
             (ratio * last as f32).round() as usize
         });
         self.last_scrub_activity = Instant::now();
-        self.seek_frame_mode(target, finished);
+        self.scrub_to_frame(target);
     }
 
     fn paint_compact_progress_bar(&mut self, ui: &mut Ui, rect: Rect, count: usize) {
@@ -2970,13 +2972,10 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
             let hover_frame = frame_at_x(rel_x);
             if resp.clicked() || resp.dragged() || resp.drag_stopped() {
                 self.last_scrub_activity = Instant::now();
-                self.seek_frame_mode(hover_frame, !resp.dragged() || resp.drag_stopped());
+                self.scrub_to_frame(hover_frame);
             }
             self.loupe = Some((hover_frame, pointer.x));
         } else {
-            if resp.drag_stopped() {
-                self.seek_frame(self.index);
-            }
             self.loupe = None;
         }
 
@@ -4217,9 +4216,7 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
                 );
                 let total = total_u as isize;
                 let next = (start_index as isize + delta).clamp(0, total - 1) as usize;
-                if !resp.drag_stopped() {
-                    self.seek_frame_mode(next, false);
-                }
+                self.scrub_to_frame(next);
                 if let Some(s) = &mut self.scrub_drag {
                     s.badge_pos = pos;
                     s.badge_frame = next;
@@ -4229,10 +4226,7 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
             }
         }
         if resp.drag_stopped() {
-            if let Some(s) = self.scrub_drag.take() {
-                // Ensure the final resting frame is decoded with exact precision
-                self.seek_frame_mode(s.badge_frame, true);
-            }
+            self.scrub_drag = None;
         }
     }
 
