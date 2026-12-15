@@ -1,6 +1,6 @@
 [package]
 name = "light-table-native"
-version = "2.4.4"
+version = "2.4.5"
 edition = "2021"
 description = "LIGHT TABLE 检片台 — 原生 GPU + libmpv 视频与序列帧逐帧检视器"
 authors = ["LIGHT TABLE"]

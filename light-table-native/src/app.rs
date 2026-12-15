@@ -30,6 +30,12 @@ const FPS_OPTIONS: &[f64] = &[12.0, 15.0, 23.976, 24.0, 25.0, 29.97, 30.0, 50.0,
 
 const CHANGELOG_ENTRIES: &[(&str, &[&str])] = &[
     (
+        "v2.4.5",
+        &[
+            "彻底移除画布上方的 GATE 标题与分辨率文字，以及画布上下 12px 黑边留白与黑色底框，视频画面 100% 纯净贴边铺满",
+        ],
+    ),
+    (
         "v2.4.4",
         &[
             "修复动态 FBO 宽高独立对齐导致视频画面轻微拉伸与内部黑边的 bug，改为严格按视频原片宽高比等比缩放",
@@ -3258,11 +3264,10 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
         self.last_stage_size = stage_rect.size();
         ui.painter().rect_filled(stage_rect, 0.0, INK);
 
-        let pad = if self.fullscreen || (self.zoom > 1.001 && self.compare_mode == CompareMode::Off)
-        {
+        let pad = if self.fullscreen || self.compare_mode == CompareMode::Off {
             vec2(0.0, 0.0)
         } else {
-            vec2(28.0, 12.0)
+            vec2(14.0, 6.0)
         };
         let mut work_rect = stage_rect.shrink2(pad);
         if self.compare_mode != CompareMode::Off {
@@ -3908,34 +3913,10 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
         self.pan = Self::clamp_pan(self.zoom, self.pan, self.gate_size);
 
         let zoomed = self.zoom > 1.001;
-        let hide_chrome = self.fullscreen || zoomed;
         let view_rect = if zoomed { stage_rect } else { gate_rect };
 
-        // Gate header above gate (hidden in fullscreen or when zoomed so video fills canvas)
-        if !hide_chrome {
-            if let Some(entry) = self.active_entry() {
-                ui.painter().text(
-                    pos2(gate_rect.left(), gate_rect.top() - 7.0),
-                    Align2::LEFT_BOTTOM,
-                    format!("GATE · {}", entry.title),
-                    FontId::new(9.5, FontFamily::Monospace),
-                    MUTED,
-                );
-                ui.painter().text(
-                    pos2(gate_rect.right(), gate_rect.top() - 7.0),
-                    Align2::RIGHT_BOTTOM,
-                    format!("{}×{} · {:.2}×", entry.width, entry.height, self.zoom),
-                    FontId::new(9.5, FontFamily::Monospace),
-                    MUTED,
-                );
-            }
-        }
-
-        // Gate interaction: Left-drag scrub, Middle-drag (or Alt+Left) pan, Wheel zoom, Double-click zoom
+        // Gate interaction: Left-drag scrub, Middle-drag (or Alt+Left) pan, Wheel zoom, Double-click play/pause
         self.handle_gate_input(ui, view_rect, Id::new("primary_gate"));
-
-        // Paint gate background
-        ui.painter().rect_filled(view_rect, 0.0, Color32::BLACK);
 
         let active_tex = self
             .active_id
