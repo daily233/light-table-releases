@@ -30,6 +30,12 @@ const FPS_OPTIONS: &[f64] = &[12.0, 15.0, 23.976, 24.0, 25.0, 29.97, 30.0, 50.0,
 
 const CHANGELOG_ENTRIES: &[(&str, &[&str])] = &[
     (
+        "v2.4.6",
+        &[
+            "进度条即时跟随指针，松手精确定位，画布黑边也可拖动，时间码旁显示总时长",
+        ],
+    ),
+    (
         "v2.4.5",
         &[
             "彻底移除画布上方的 GATE 标题与分辨率文字，以及画布上下 12px 黑边留白与黑色底框，视频画面 100% 纯净贴边铺满",
@@ -366,7 +372,8 @@ struct ScrubDrag {
     badge_frame: usize,
     delta_frames: isize,
     speed_mult: f32,
-    last_seek_at: Instant,
+    fine: bool,
+    width: f32,
 }
 
 pub struct LightTableApp {
@@ -406,7 +413,7 @@ pub struct LightTableApp {
     // Interactive states
     popover: OpenPopover,
     scrub_drag: Option<ScrubDrag>,
-    pan_drag_origin: Option<(Pos2, Vec2)>,
+    pan_drag_origin: Option<(Pos2, Vec2, egui::PointerButton)>,
     filmstrip_drag: bool,
     filmstrip_scroll_x: f32,
     filmstrip_zoom: f32,
@@ -975,6 +982,9 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
 
         self.library.push(entry);
         self.active_id = Some(id);
+        self.filmstrip_drag = false;
+        self.scrub_drag = None;
+        self.pan_drag_origin = None;
         self.index = 0;
         self.fps = fps;
         self.zoom = 1.0;
@@ -1233,7 +1243,7 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
             }
         }
         if self.compare_sync && self.compare_mode != CompareMode::Off {
-            self.sync_compare_to_frame(next);
+            self.sync_compare_mode(next, exact);
         }
     }
 
@@ -1273,6 +1283,10 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
     }
 
     fn sync_compare_to_frame(&mut self, target_frame: usize) {
+        self.sync_compare_mode(target_frame, true);
+    }
+
+    fn sync_compare_mode(&mut self, target_frame: usize, exact: bool) {
         let Some(cid) = self.compare_id else {
             return;
         };
@@ -1288,7 +1302,7 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
         self.compare_index = clamped;
         if ckind.is_mpv_backed() {
             if let Some(cmp) = &mut self.mpv_compare {
-                cmp.seek_seconds(clamped as f64 / cfps);
+                cmp.seek_seconds_mode(clamped as f64 / cfps, exact);
             }
         }
     }
@@ -1839,7 +1853,8 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
                     }
                     MpvEventOut::Error(err) => toast_to_show = Some(err),
                     MpvEventOut::TimePos(t) => {
-                        if Instant::now() >= self.suppress_mpv_time_until
+                        if !self.filmstrip_drag && self.scrub_drag.is_none()
+                            && Instant::now() >= self.suppress_mpv_time_until
                             && self
                                 .active_entry()
                                 .map(|e| e.kind.is_mpv_backed())
@@ -1892,7 +1907,8 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
         if let Some(msg) = toast_to_show {
             self.show_toast(msg);
         }
-        if mpv_hit_eof && (was_playing_before_poll || self.playing) {
+        if mpv_hit_eof && !self.filmstrip_drag && self.scrub_drag.is_none()
+            && (was_playing_before_poll || self.playing) {
             self.advance_playlist();
         }
 
@@ -2600,6 +2616,25 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
         }
     }
 
+    fn track_input(&mut self, resp: &egui::Response, track: Rect, count: usize) {
+        let held = resp.is_pointer_button_down_on() || resp.dragged();
+        let finished = resp.drag_stopped() || resp.clicked();
+        if count == 0 || !(held || finished) {
+            return;
+        }
+        if held && !self.filmstrip_drag {
+            self.pause_playback();
+        }
+        self.filmstrip_drag = held && !finished;
+        let last = count.saturating_sub(1);
+        let target = resp.ctx.input(|i| i.pointer.interact_pos()).map_or(self.index, |p| {
+            let ratio = ((p.x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0);
+            (ratio * last as f32).round() as usize
+        });
+        self.last_scrub_activity = Instant::now();
+        self.seek_frame_mode(target, finished);
+    }
+
     fn paint_compact_progress_bar(&mut self, ui: &mut Ui, rect: Rect, count: usize) {
         let resp = ui.interact(rect, Id::new("compact_prog_bar"), Sense::click_and_drag());
         let cy = rect.center().y;
@@ -2610,6 +2645,7 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
         ui.painter()
             .rect_filled(track, 2.0, Color32::from_rgba_unmultiplied(241, 234, 223, 28));
 
+        self.track_input(&resp, track, count);
         let ratio = if count > 1 {
             (self.index as f32 / (count - 1) as f32).clamp(0.0, 1.0)
         } else {
@@ -2628,33 +2664,6 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
             .circle_filled(pos2(fill_x, cy), knob_r, PAPER);
         ui.painter()
             .circle_stroke(pos2(fill_x, cy), knob_r, Stroke::new(1.2, ACCENT));
-
-        if resp.drag_started() {
-            self.pause_playback();
-        }
-        if resp.clicked() || resp.dragged() {
-            self.filmstrip_drag = resp.dragged();
-            if let Some(pos) = resp.interact_pointer_pos() {
-                let r = ((pos.x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0);
-                let target = ((r * (count.saturating_sub(1)) as f32).round() as usize)
-                    .min(count.saturating_sub(1));
-                let now = Instant::now();
-                if resp.clicked() {
-                    self.last_scrub_activity = now;
-                    self.seek_frame_mode(target, true);
-                } else if target != self.index
-                    && now.duration_since(self.last_scrub_activity) >= Duration::from_millis(33)
-                {
-                    let jump = (target as isize - self.index as isize).abs();
-                    self.last_scrub_activity = now;
-                    self.seek_frame_mode(target, jump <= 12);
-                }
-            }
-        } else if resp.drag_stopped() {
-            self.filmstrip_drag = false;
-            self.last_scrub_activity = Instant::now();
-            self.seek_frame_mode(self.index, true);
-        }
     }
 
     fn paint_meta_row(&mut self, ui: &mut Ui, rect: Rect) {
@@ -2818,26 +2827,12 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
             });
         }
 
+        let seconds = self.active_entry()
+            .filter(|e| e.kind.is_mpv_backed() && e.duration > 0.0)
+            .map_or(secs, |e| e.duration).round() as u64;
+        let duration = format!("{}分{}秒", seconds / 60, seconds % 60);
+
         // Right timecode & frame counter (click to cycle SMPTE / Clock / Frames)
-        let counter_str = format!(" / {:03}", count);
-        let c_galley = ui.painter().layout_no_wrap(
-            counter_str,
-            FontId::new(11.5, FontFamily::Monospace),
-            MUTED,
-        );
-        let c_pos = pos2(right_x - c_galley.size().x, cy - c_galley.size().y * 0.5);
-        ui.painter().galley(c_pos, c_galley, MUTED);
-
-        let cur_str = format!("{:03}", if count > 0 { self.index } else { 0 });
-        let cur_galley =
-            ui.painter()
-                .layout_no_wrap(cur_str, FontId::new(12.5, FontFamily::Monospace), PAPER);
-        let cur_pos = pos2(
-            c_pos.x - cur_galley.size().x,
-            cy - cur_galley.size().y * 0.5,
-        );
-        ui.painter().galley(cur_pos, cur_galley, PAPER);
-
         let tc = match self.timecode_mode {
             TimecodeMode::Smpte => format_tc(self.index, self.fps),
             TimecodeMode::Clock => {
@@ -2848,13 +2843,20 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
             }
             TimecodeMode::Frames => format!("F{:05}", self.index),
         };
-        let tc_galley =
-            ui.painter()
-                .layout_no_wrap(tc, FontId::new(12.5, FontFamily::Monospace), ACCENT);
-        let tc_pos = pos2(
-            cur_pos.x - 16.0 - tc_galley.size().x,
-            cy - tc_galley.size().y * 0.5,
-        );
+        let available = (right_x - tl_rect.right() - 14.0).max(1.0);
+        let layout = |text: String, size| ui.painter().layout_no_wrap(
+            text, FontId::new(size, FontFamily::Monospace), ACCENT);
+        let current = if count > 0 { self.index } else { 0 };
+        let mut tc_galley = layout(
+            format!("{tc}  /  {duration}    {current:03} / {count:03}"), 12.0);
+        if tc_galley.size().x > available {
+            tc_galley = layout(format!("{tc} / {duration}"), 11.5);
+        }
+        if tc_galley.size().x > available {
+            let size = 11.5 * available / tc_galley.size().x;
+            tc_galley = layout(format!("{tc} / {duration}"), size);
+        }
+        let tc_pos = pos2(right_x - tc_galley.size().x, cy - tc_galley.size().y * 0.5);
         let tc_hit = Rect::from_min_max(
             pos2(tc_pos.x - 6.0, rect.top() + 2.0),
             pos2(right_x, rect.bottom() - 2.0),
@@ -2942,7 +2944,9 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
             self.filmstrip_drag = false;
         }
 
-        if let Some(pointer) = resp.interact_pointer_pos().or_else(|| {
+        if let Some(pointer) = resp.interact_pointer_pos()
+            .or_else(|| resp.drag_stopped().then(|| ui.ctx().input(|i| i.pointer.interact_pos())).flatten())
+            .or_else(|| {
             if resp.hovered() {
                 ui.ctx().input(|i| i.pointer.hover_pos())
             } else {
@@ -2964,11 +2968,15 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
             let rel_x =
                 (pointer.x - viewport_rect.left() + self.filmstrip_scroll_x).clamp(0.0, strip_w);
             let hover_frame = frame_at_x(rel_x);
-            if resp.clicked() || resp.dragged() {
-                self.seek_frame(hover_frame);
+            if resp.clicked() || resp.dragged() || resp.drag_stopped() {
+                self.last_scrub_activity = Instant::now();
+                self.seek_frame_mode(hover_frame, !resp.dragged() || resp.drag_stopped());
             }
             self.loupe = Some((hover_frame, pointer.x));
         } else {
+            if resp.drag_stopped() {
+                self.seek_frame(self.index);
+            }
             self.loupe = None;
         }
 
@@ -3324,6 +3332,7 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
 
         let track = Rect::from_center_size(rect.center(), vec2((rect.width() - 36.0).max(40.0), 6.0));
         let resp = ui.interact(rect, Id::new("audio_time_track"), Sense::click_and_drag());
+        self.track_input(&resp, track, count);
         if resp.hovered() || resp.dragged() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
@@ -3378,15 +3387,6 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
                 FontId::new(10.0, FontFamily::Monospace),
                 PAPER,
             );
-        }
-
-        if (resp.clicked() || resp.dragged()) && count > 0 {
-            if let Some(pos) = resp.interact_pointer_pos() {
-                let ratio = ((pos.x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0);
-                let target = ((ratio * (count.saturating_sub(1) as f32)).round() as usize)
-                    .min(count.saturating_sub(1));
-                self.seek_frame_mode(target, resp.clicked());
-            }
         }
     }
 
@@ -3604,14 +3604,8 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
             );
             if resp.double_clicked() {
                 self.toggle_play();
-            } else if resp.clicked() || resp.dragged() {
-                if let Some(pos) = resp.interact_pointer_pos() {
-                    let ratio =
-                        ((pos.x - wf_rect.left()) / wf_rect.width().max(1.0)).clamp(0.0, 1.0);
-                    let target = ((ratio * (count.saturating_sub(1) as f32)).round() as usize)
-                        .min(count.saturating_sub(1));
-                    self.seek_frame_mode(target, resp.clicked());
-                }
+            } else {
+                self.track_input(&resp, wf_rect, count);
             }
             if resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -3916,7 +3910,7 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
         let view_rect = if zoomed { stage_rect } else { gate_rect };
 
         // Gate interaction: Left-drag scrub, Middle-drag (or Alt+Left) pan, Wheel zoom, Double-click play/pause
-        self.handle_gate_input(ui, view_rect, Id::new("primary_gate"));
+        self.handle_gate_input(ui, stage_rect, Id::new("primary_gate"));
 
         let active_tex = self
             .active_id
@@ -4084,9 +4078,9 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
         let gate_rect = Self::compute_gate_rect(stage_rect, aspect, self.fullscreen);
         if interactive_scrub {
             self.gate_size = gate_rect.size();
-            self.handle_gate_input(ui, gate_rect, Id::new("side_gate_a"));
+            self.handle_gate_input(ui, stage_rect, Id::new("side_gate_a"));
         } else {
-            self.handle_gate_input(ui, gate_rect, Id::new("side_gate_b"));
+            self.handle_gate_input(ui, stage_rect, Id::new("side_gate_b"));
         }
 
         if let Some(hdr) = header {
@@ -4159,22 +4153,31 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
         }
 
         // Middle mouse button (or Alt + Left) pans view
-        let middle_down = ui.ctx().input(|i| {
-            i.pointer.button_down(egui::PointerButton::Middle)
-                || (i.pointer.primary_down() && i.modifiers.alt)
-        });
-        if resp.hovered() && middle_down && self.pan_drag_origin.is_none() {
-            if let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos()) {
-                self.pan_drag_origin = Some((pos, self.pan));
-            }
-        }
-        if let Some((start_pos, start_pan)) = self.pan_drag_origin {
-            if middle_down {
-                if let Some(cur_pos) = ui.ctx().input(|i| i.pointer.interact_pos()) {
-                    let z = self.zoom;
-                    self.set_view(z, start_pan + (cur_pos - start_pos));
+        // Capture the initiating button. Changing Alt mid-gesture must not change modes.
+        if self.pan_drag_origin.is_none() && self.scrub_drag.is_none()
+            && resp.is_pointer_button_down_on()
+        {
+            ui.ctx().input(|i| {
+                let button = if i.pointer.button_down(egui::PointerButton::Middle) {
+                    egui::PointerButton::Middle
+                } else if i.modifiers.alt && i.pointer.primary_down() {
+                    egui::PointerButton::Primary
+                } else {
+                    return;
+                };
+                if let Some(origin) = i.pointer.press_origin() {
+                    self.pan_drag_origin = Some((origin, self.pan, button));
                 }
-            } else {
+            });
+        }
+        if let Some((origin, pan, button)) = self.pan_drag_origin {
+            let (down, pos) = ui.ctx().input(|i| (i.pointer.button_down(button), i.pointer.interact_pos()));
+            if let Some(pos) = pos {
+                self.set_view(self.zoom, pan + (pos - origin));
+                // Rebase at the clamped position so reversing at an edge is immediate.
+                self.pan_drag_origin = Some((pos, self.pan, button));
+            }
+            if !down {
                 self.pan_drag_origin = None;
             }
             return;
@@ -4187,54 +4190,41 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
                 let now = Instant::now();
                 self.hint_until = now;
                 self.scrub_drag = Some(ScrubDrag {
-                    start_x: pos.x,
+                    start_x: ui.ctx().input(|i| i.pointer.press_origin()).unwrap_or(pos).x,
                     start_index: self.index,
                     badge_pos: pos,
                     badge_frame: self.index,
                     delta_frames: 0,
                     speed_mult: 1.0,
-                    last_seek_at: now - Duration::from_millis(20),
+                    fine: ui.ctx().input(|i| i.modifiers.shift),
+                    width: gate_rect.width(),
                 });
             }
         }
-        if resp.dragged_by(egui::PointerButton::Primary) {
-            if let (Some(pos), Some((start_x, start_index, last_seek_at))) = (
-                resp.interact_pointer_pos(),
+        if resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped() {
+            if let (Some(pos), Some((start_x, start_index, fine, width))) = (
+                ui.ctx().input(|i| i.pointer.interact_pos()),
                 self.scrub_drag
                     .as_ref()
-                    .map(|s| (s.start_x, s.start_index, s.last_seek_at)),
+                    .map(|s| (s.start_x, s.start_index, s.fine, s.width)),
             ) {
-                let fine = ui.ctx().input(|i| i.modifiers.shift);
                 let total_u = self.frame_count().max(1);
                 let (delta, speed_mult) = compute_accelerated_scrub_delta(
                     pos.x - start_x,
-                    gate_rect.width(),
+                    width,
                     total_u,
                     fine,
                 );
                 let total = total_u as isize;
                 let next = (start_index as isize + delta).clamp(0, total - 1) as usize;
-                let now = Instant::now();
-                let mut did_seek = false;
-                let jump = (next as isize - self.index as isize).abs();
-                let min_interval = if jump <= 5 {
-                    Duration::from_millis(16)
-                } else {
-                    Duration::from_millis(28)
-                };
-                if next != self.index && now.duration_since(last_seek_at) >= min_interval {
-                    // Fine scrubbing (<= 5 frames) uses exact decode; fast jumps use lightweight keyframe seek
-                    self.seek_frame_mode(next, jump <= 5);
-                    did_seek = true;
+                if !resp.drag_stopped() {
+                    self.seek_frame_mode(next, false);
                 }
                 if let Some(s) = &mut self.scrub_drag {
                     s.badge_pos = pos;
                     s.badge_frame = next;
                     s.delta_frames = next as isize - start_index as isize;
                     s.speed_mult = speed_mult;
-                    if did_seek {
-                        s.last_seek_at = now;
-                    }
                 }
             }
         }

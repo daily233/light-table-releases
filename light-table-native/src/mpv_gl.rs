@@ -101,8 +101,9 @@ pub struct GlMpvPlayer {
     pub meta: VideoMeta,
     pub paused: bool,
     pub time_pos: f64,
-    seek_in_flight: Option<std::time::Instant>,
-    pending_seek: Option<(f64, bool)>,
+    last_preview: Option<std::time::Instant>,
+    pending_preview: Option<f64>,
+    exact_target: Option<(f64, std::time::Instant)>,
 }
 
 impl GlMpvPlayer {
@@ -229,8 +230,9 @@ impl GlMpvPlayer {
                 meta: VideoMeta::default(),
                 paused: true,
                 time_pos: 0.0,
-                seek_in_flight: None,
-                pending_seek: None,
+                last_preview: None,
+                pending_preview: None,
+                exact_target: None,
             };
             player.resize_fbo(gl, 1280, 720, false);
             Ok(player)
@@ -315,6 +317,9 @@ impl GlMpvPlayer {
     pub fn open(&mut self, path: &str) -> Result<(), String> {
         self.current_path = Some(path.to_string());
         self.paused = true;
+        self.last_preview = None;
+        self.pending_preview = None;
+        self.exact_target = None;
         self.time_pos = 0.0;
         unsafe {
             let _ = self.api.set_prop_str(self.mpv, "pause", "yes");
@@ -326,6 +331,7 @@ impl GlMpvPlayer {
     }
 
     pub fn play(&mut self) {
+        self.exact_target = None;
         unsafe {
             if self.meta.duration > 0.0 && self.time_pos >= self.meta.duration - 0.05 {
                 let _ = self
@@ -358,17 +364,31 @@ impl GlMpvPlayer {
     pub fn seek_seconds_mode(&mut self, seconds: f64, exact: bool) {
         let s = seconds.max(0.0);
         self.time_pos = s;
-        // Single-flight coalescing: if a previous seek is still decoding (< 250ms),
-        // overwrite pending_seek with the latest position instead of piling up mpv's FIFO queue.
-        if self
-            .seek_in_flight
-            .is_some_and(|t| t.elapsed().as_millis() < 250)
-        {
-            self.pending_seek = Some((s, exact));
-            return;
+        if exact {
+            // A release supersedes every queued preview, even without a render callback.
+            self.pending_preview = None;
+            self.exact_target = Some((s, std::time::Instant::now()));
+            self.dispatch_seek(s, true);
+        } else {
+            self.exact_target = None;
+            self.pending_preview = Some(s);
+            self.flush_preview();
         }
-        self.pending_seek = None;
-        self.dispatch_seek(s, exact);
+    }
+
+    fn flush_preview(&mut self) {
+        let Some(seconds) = self.pending_preview else { return };
+        let interval = std::time::Duration::from_millis(32);
+        if let Some(last) = self.last_preview {
+            let remaining = interval.saturating_sub(last.elapsed());
+            if !remaining.is_zero() {
+                self.wake.egui_ctx.request_repaint_after(remaining);
+                return;
+            }
+        }
+        self.pending_preview = None;
+        self.last_preview = Some(std::time::Instant::now());
+        self.dispatch_seek(seconds, false);
     }
 
     fn dispatch_seek(&mut self, seconds: f64, exact: bool) {
@@ -378,7 +398,6 @@ impl GlMpvPlayer {
         } else {
             "absolute+keyframes"
         };
-        self.seek_in_flight = Some(std::time::Instant::now());
         unsafe {
             let _ = self.api.cmd_async(self.mpv, 0, &["seek", &text, mode]);
         }
@@ -386,6 +405,7 @@ impl GlMpvPlayer {
     }
 
     pub fn step(&mut self, delta: i32) {
+        self.exact_target = None;
         self.pause();
         let cmd = if delta >= 0 {
             "frame-step"
@@ -434,6 +454,7 @@ impl GlMpvPlayer {
     }
 
     pub fn poll_events(&mut self) -> Vec<MpvEventOut> {
+        self.flush_preview();
         let mut out = Vec::new();
         self.wake.dirty_events.store(false, Ordering::Release);
         unsafe {
@@ -559,6 +580,15 @@ impl GlMpvPlayer {
                         match name.as_ref() {
                             "time-pos" if prop.format == MPV_FORMAT_DOUBLE => {
                                 let t = *(prop.data as *const f64);
+                                if let Some((target, sent)) = self.exact_target {
+                                    // Ignore late keyframe previews while the final seek settles.
+                                    if self.paused && (t - target).abs() > 0.5 / self.meta.fps.max(1.0)
+                                        && sent.elapsed() < std::time::Duration::from_secs(2)
+                                    {
+                                        continue;
+                                    }
+                                    self.exact_target = None;
+                                }
                                 self.time_pos = t;
                                 out.push(MpvEventOut::TimePos(t));
                             }
@@ -678,12 +708,6 @@ impl GlMpvPlayer {
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             gl.bind_texture(glow::TEXTURE_2D, None);
             gl.use_program(None);
-        }
-
-        // Previous seek has rendered a fresh frame: immediately dispatch the latest coalesced seek if any
-        self.seek_in_flight = None;
-        if let Some((s, exact)) = self.pending_seek.take() {
-            self.dispatch_seek(s, exact);
         }
     }
 
