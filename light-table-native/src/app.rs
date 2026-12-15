@@ -33,6 +33,7 @@ const CHANGELOG_ENTRIES: &[(&str, &[&str])] = &[
         "v2.4.7",
         &[
             "进度条、音频条、波形、胶片和画布拖动时精确预览当前帧，合并连续定位请求，按住不动或松手时不重复解码",
+            "当前时间与总时长同步切换时间码、分秒毫秒和帧数格式，帧数模式隐藏重复计数",
         ],
     ),
     (
@@ -2829,28 +2830,29 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
             });
         }
 
-        let seconds = self.active_entry()
+        let current = if count > 0 { self.index } else { 0 };
+        let total_seconds = self.active_entry()
             .filter(|e| e.kind.is_mpv_backed() && e.duration > 0.0)
-            .map_or(secs, |e| e.duration).round() as u64;
-        let duration = format!("{}分{}秒", seconds / 60, seconds % 60);
-
-        // Right timecode & frame counter (click to cycle SMPTE / Clock / Frames)
-        let tc = match self.timecode_mode {
-            TimecodeMode::Smpte => format_tc(self.index, self.fps),
+            .map_or(secs, |e| e.duration);
+        let format_time = |frame: usize, seconds: f64| match self.timecode_mode {
+            TimecodeMode::Smpte => format_tc(frame, self.fps),
             TimecodeMode::Clock => {
-                let sec = self.index as f64 / self.fps.max(1.0);
-                let mins = (sec / 60.0).floor() as u64;
-                let rem = sec - (mins as f64) * 60.0;
-                format!("{mins:02}:{rem:06.3}")
+                let ms = (seconds * 1000.0).round() as u64;
+                format!("{:02}:{:02}.{:03}", ms / 60000, ms / 1000 % 60, ms % 1000)
             }
-            TimecodeMode::Frames => format!("F{:05}", self.index),
+            TimecodeMode::Frames => format!("F{frame:05}"),
         };
+        let tc = format_time(current, current as f64 / self.fps.max(1.0));
+        let duration = format_time(count, total_seconds);
         let available = (right_x - tl_rect.right() - 14.0).max(1.0);
         let layout = |text: String, size| ui.painter().layout_no_wrap(
             text, FontId::new(size, FontFamily::Monospace), ACCENT);
-        let current = if count > 0 { self.index } else { 0 };
-        let mut tc_galley = layout(
-            format!("{tc}  /  {duration}    {current:03} / {count:03}"), 12.0);
+        let label = if matches!(self.timecode_mode, TimecodeMode::Frames) {
+            format!("{tc} / {duration}")
+        } else {
+            format!("{tc}  /  {duration}    {current:03} / {count:03}")
+        };
+        let mut tc_galley = layout(label, 12.0);
         if tc_galley.size().x > available {
             tc_galley = layout(format!("{tc} / {duration}"), 11.5);
         }
