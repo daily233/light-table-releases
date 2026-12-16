@@ -148,6 +148,12 @@ impl GlMpvPlayer {
             let _ = api.set_opt(mpv, "sigmoid-upscaling", "no");
             let _ = api.set_opt(mpv, "deband", "no");
             // Keep startup readahead small so newly opened videos respond immediately to scrubbing
+            let _ = api.set_opt(mpv, "cache", "yes");
+            let _ = api.set_opt(mpv, "demuxer-seekable-cache", "yes");
+            let _ = api.set_opt(mpv, "demuxer-max-bytes", "64MiB");
+            let _ = api.set_opt(mpv, "demuxer-max-back-bytes", "32MiB");
+            let _ = api.set_opt(mpv, "hr-seek-framedrop", "yes");
+            let _ = api.set_opt(mpv, "vd-lavc-fast", "yes");
             let _ = api.set_opt(mpv, "demuxer-readahead-secs", "2");
             let _ = api.set_opt(mpv, "cache-secs", "2");
 
@@ -383,7 +389,7 @@ impl GlMpvPlayer {
         let Some(target @ (seconds, exact)) = self.pending_seek else { return };
         if let Some(start) = self.seek_in_flight {
             // Allow slow long-GOP decodes to finish. Wake even when paused.
-            let remaining = std::time::Duration::from_millis(500)
+            let remaining = std::time::Duration::from_millis(180)
                 .saturating_sub(start.elapsed());
             if !remaining.is_zero() {
                 self.wake.egui_ctx.request_repaint_after(remaining);

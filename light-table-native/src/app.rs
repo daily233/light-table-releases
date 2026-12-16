@@ -26,9 +26,17 @@ use crate::win_window::WinWindowController;
 const MIN_ZOOM: f32 = 1.0;
 const MAX_ZOOM: f32 = 8.0;
 const MAX_LIBRARY: usize = 64;
-const FPS_OPTIONS: &[f64] = &[12.0, 15.0, 23.976, 24.0, 25.0, 29.97, 30.0, 50.0, 60.0];
+const FPS_OPTIONS: &[f64] = &[12.0, 15.0, 23.976, 24.0, 25.0, 29.97, 30.0, 50.0, 60.0, 120.0];
 
 const CHANGELOG_ENTRIES: &[(&str, &[&str])] = &[
+    (
+        "v2.4.8",
+        &[
+            "进度条、胶片条和画布快拖时预览关键帧，慢拖和 Shift 微调保持精确，停顿约 90 毫秒或松手时自动对准目标帧",
+            "增加前后寻址缓存，优化长视频往返拖动和解码响应",
+            "新增 120 fps 选项，播放和交互期间支持高刷重绘",
+        ],
+    ),
     (
         "v2.4.7",
         &[
@@ -450,6 +458,7 @@ pub struct LightTableApp {
     album_name_input: String,
     thumb_pause: std::sync::Arc<std::sync::atomic::AtomicBool>,
     last_scrub_activity: Instant,
+    scrub_preview: bool,
 }
 
 impl LightTableApp {
@@ -564,6 +573,7 @@ impl LightTableApp {
             album_name_input: String::new(),
             thumb_pause: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             last_scrub_activity: now - Duration::from_secs(1),
+            scrub_preview: false,
         };
 
         if !startup_paths.is_empty() {
@@ -861,6 +871,7 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
             mpv.stop();
         }
 
+        self.scrub_preview = false;
         self.active_id = Some(id);
         self.fps = if kind.is_mpv_backed() {
             entry_fps
@@ -991,6 +1002,7 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
         self.active_id = Some(id);
         self.filmstrip_drag = false;
         self.scrub_drag = None;
+        self.scrub_preview = false;
         self.pan_drag_origin = None;
         self.index = 0;
         self.fps = fps;
@@ -1224,14 +1236,37 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
         }
     }
 
-    fn scrub_to_frame(&mut self, target: usize) {
-        // Every scrub request is exact, including the last pointer sample on release.
-        if target != self.index {
-            self.seek_frame(target);
+    fn scrub_to_frame(&mut self, target: usize, fine: bool, finished: bool) {
+        if target == self.index {
+            if fine || finished {
+                self.settle_scrub();
+            }
+            return;
+        }
+        let now = Instant::now();
+        let frames = target.abs_diff(self.index);
+        let jump_secs = frames as f64 / self.fps.max(1.0);
+        let elapsed = now.duration_since(self.last_scrub_activity).as_secs_f64();
+        self.last_scrub_activity = now;
+        // Keep short inspections exact even at high pointer sample rates.
+        let rapid = frames > 5 && jump_secs >= 0.25 && elapsed < 0.05
+            && jump_secs > 30.0 * elapsed;
+        let exact = finished || fine || !(jump_secs > 1.5 || rapid);
+        self.seek_frame_mode(target, exact);
+    }
+
+    fn settle_scrub(&mut self) {
+        if self.scrub_preview {
+            self.seek_frame(self.index);
         }
     }
 
     fn seek_frame(&mut self, target_frame: usize) {
+        self.seek_frame_mode(target_frame, true);
+    }
+
+    fn seek_frame_mode(&mut self, target_frame: usize, exact: bool) {
+        self.scrub_preview = !exact;
         let total = self.frame_count();
         if total == 0 {
             return;
@@ -1246,11 +1281,11 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
             let secs = next as f64 / self.fps.max(1.0);
             self.suppress_mpv_time_until = Instant::now() + Duration::from_millis(140);
             if let Some(mpv) = &mut self.mpv_main {
-                mpv.seek_seconds(secs);
+                mpv.seek_seconds_mode(secs, exact);
             }
         }
         if self.compare_sync && self.compare_mode != CompareMode::Off {
-            self.sync_compare_to_frame(next);
+            self.sync_compare_to_frame_mode(next, exact);
         }
     }
 
@@ -1290,6 +1325,10 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
     }
 
     fn sync_compare_to_frame(&mut self, target_frame: usize) {
+        self.sync_compare_to_frame_mode(target_frame, true);
+    }
+
+    fn sync_compare_to_frame_mode(&mut self, target_frame: usize, exact: bool) {
         let Some(cid) = self.compare_id else {
             return;
         };
@@ -1305,7 +1344,7 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
         self.compare_index = clamped;
         if ckind.is_mpv_backed() {
             if let Some(cmp) = &mut self.mpv_compare {
-                cmp.seek_seconds(clamped as f64 / cfps);
+                cmp.seek_seconds_mode(clamped as f64 / cfps, exact);
             }
         }
     }
@@ -1328,7 +1367,9 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
         self.pause_playback();
         let cur = self.index as isize;
         let next = (cur + delta).clamp(0, (total as isize) - 1) as usize;
-        if self.active_entry().map(|e| e.kind) == Some(SourceKind::Video) && delta.abs() <= 10 {
+        if self.scrub_preview {
+            self.seek_frame(next);
+        } else if self.active_entry().map(|e| e.kind) == Some(SourceKind::Video) && delta.abs() <= 10 {
             self.index = next;
             self.suppress_mpv_time_until = Instant::now() + Duration::from_millis(140);
             if let Some(mpv) = &mut self.mpv_main {
@@ -1346,6 +1387,7 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
         let Some(kind) = self.active_entry().map(|e| e.kind) else {
             return;
         };
+        self.settle_scrub();
         self.playing = !self.playing;
         let total = self.frame_count();
         if self.playing {
@@ -1987,7 +2029,7 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
                     }
                     ctx.request_repaint();
                 } else {
-                    ctx.request_repaint_after(Duration::from_millis(16));
+                    ctx.request_repaint_after(Duration::from_millis(8));
                 }
             }
         }
@@ -2440,7 +2482,7 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
                     .unwrap_or(0.5);
                 if self.win_ctrl.restore_for_drag(ui.ctx(), ratio) {
                     self.pending_start_drag_at = Some(Instant::now() + Duration::from_millis(24));
-                    ui.ctx().request_repaint_after(Duration::from_millis(10));
+                    ui.ctx().request_repaint_after(Duration::from_millis(8));
                 } else {
                     ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
                 }
@@ -2625,7 +2667,7 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
         if count == 0 || !(held || finished) {
             return;
         }
-        if held && !self.filmstrip_drag {
+        if !self.filmstrip_drag {
             self.pause_playback();
         }
         self.filmstrip_drag = held && !finished;
@@ -2634,8 +2676,7 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
             let ratio = ((p.x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0);
             (ratio * last as f32).round() as usize
         });
-        self.last_scrub_activity = Instant::now();
-        self.scrub_to_frame(target);
+        self.scrub_to_frame(target, resp.ctx.input(|i| i.modifiers.shift), finished);
     }
 
     fn paint_compact_progress_bar(&mut self, ui: &mut Ui, rect: Rect, count: usize) {
@@ -2973,8 +3014,8 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
                 (pointer.x - viewport_rect.left() + self.filmstrip_scroll_x).clamp(0.0, strip_w);
             let hover_frame = frame_at_x(rel_x);
             if resp.clicked() || resp.dragged() || resp.drag_stopped() {
-                self.last_scrub_activity = Instant::now();
-                self.scrub_to_frame(hover_frame);
+                self.scrub_to_frame(hover_frame, ui.ctx().input(|i| i.modifiers.shift),
+                    resp.clicked() || resp.drag_stopped());
             }
             self.loupe = Some((hover_frame, pointer.x));
         } else {
@@ -3442,7 +3483,7 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
             bass_energy /= 6.0;
         }
         if self.playing {
-            ui.ctx().request_repaint_after(Duration::from_millis(33));
+            ui.ctx().request_repaint_after(Duration::from_millis(8));
         }
 
         // Centered studio visualizer box
@@ -4218,7 +4259,7 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
                 );
                 let total = total_u as isize;
                 let next = (start_index as isize + delta).clamp(0, total - 1) as usize;
-                self.scrub_to_frame(next);
+                self.scrub_to_frame(next, fine || ui.ctx().input(|i| i.modifiers.shift), resp.drag_stopped());
                 if let Some(s) = &mut self.scrub_drag {
                     s.badge_pos = pos;
                     s.badge_frame = next;
@@ -5072,9 +5113,11 @@ impl eframe::App for LightTableApp {
         self.tick_updates(&ctx, frame);
 
         // Pause background thumbnailer whenever user is actively scrubbing/dragging
-        let user_busy = self.scrub_drag.is_some()
-            || self.filmstrip_drag
-            || self.last_scrub_activity.elapsed() < Duration::from_millis(300);
+        let cooldown = Duration::from_millis(300).saturating_sub(self.last_scrub_activity.elapsed());
+        if !cooldown.is_zero() {
+            ctx.request_repaint_after(cooldown);
+        }
+        let user_busy = self.scrub_drag.is_some() || self.filmstrip_drag || !cooldown.is_zero();
         self.thumb_pause
             .store(user_busy, std::sync::atomic::Ordering::Relaxed);
 
@@ -5150,6 +5193,27 @@ impl eframe::App for LightTableApp {
 
         // Throttle idle (no-button) WM_MOUSEMOVE inside the center canvas so hovering doesn't spin GPU at 20%+
         let ppp = ctx.pixels_per_point().max(1.0);
+        // Handle releases outside the original widget as well as stationary holds.
+        let dragging = self.filmstrip_drag || self.scrub_drag.is_some();
+        if dragging && !ctx.input(|i| i.pointer.any_down()) {
+            self.filmstrip_drag = false;
+            self.scrub_drag = None;
+        }
+        if self.scrub_preview {
+            let remaining = Duration::from_millis(90).saturating_sub(self.last_scrub_activity.elapsed());
+            if remaining.is_zero() || (!self.filmstrip_drag && self.scrub_drag.is_none()) {
+                self.settle_scrub();
+            } else {
+                ctx.request_repaint_after(remaining);
+            }
+        }
+        if self.playing
+            || (self.compare_mode != CompareMode::Off && self.compare_playing)
+            || (dragging && ctx.input(|i| i.pointer.delta() != Vec2::ZERO))
+        {
+            ctx.request_repaint_after(Duration::from_millis(8));
+        }
+
         let cr = ctx.content_rect();
         let top_pad = if self.fullscreen { 12.0 } else { 52.0 };
         let bot_pad = dock_h + 12.0;
