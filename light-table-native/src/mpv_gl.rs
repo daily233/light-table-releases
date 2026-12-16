@@ -97,6 +97,7 @@ pub struct GlMpvPlayer {
     tex: glow::Texture,
     tex_id: Option<egui::TextureId>,
     tex_size: (u32, u32),
+    frame_ready: bool,
     near_filter: Option<bool>,
     pub current_path: Option<String>,
     pub meta: VideoMeta,
@@ -233,6 +234,7 @@ impl GlMpvPlayer {
                 tex,
                 tex_id: None,
                 tex_size: (0, 0),
+                frame_ready: false,
                 near_filter: None,
                 current_path: None,
                 meta: VideoMeta::default(),
@@ -259,12 +261,12 @@ impl GlMpvPlayer {
     }
 
     pub fn texture_id(&self) -> Option<egui::TextureId> {
-        self.tex_id
+        self.tex_id.filter(|_| self.frame_ready)
     }
 
     fn resize_fbo(&mut self, gl: &glow::Context, w: u32, h: u32, pixelated: bool) {
-        let w = w.clamp(16, 4096);
-        let h = h.clamp(16, 4096);
+        let w = w.clamp(1, 4096);
+        let h = h.clamp(1, 4096);
         let size_changed = self.tex_size != (w, h);
         let filter_changed = self.near_filter != Some(pixelated);
         if !size_changed && !filter_changed {
@@ -273,6 +275,7 @@ impl GlMpvPlayer {
         unsafe {
             gl.bind_texture(glow::TEXTURE_2D, Some(self.tex));
             if size_changed {
+                self.frame_ready = false;
                 gl.tex_image_2d(
                     glow::TEXTURE_2D,
                     0,
@@ -313,8 +316,6 @@ impl GlMpvPlayer {
                     Some(self.tex),
                     0,
                 );
-                gl.clear_color(0.0, 0.0, 0.0, 1.0);
-                gl.clear(glow::COLOR_BUFFER_BIT);
                 gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             }
             gl.bind_texture(glow::TEXTURE_2D, None);
@@ -656,42 +657,25 @@ impl GlMpvPlayer {
     }
 
     /// Render any pending video frame into our OpenGL FBO texture.
-    pub fn render_if_needed(&mut self, gl: &glow::Context, pixelated: bool, max_w: u32, max_h: u32) {
-        let raw_w = self.meta.width.max(320);
-        let raw_h = self.meta.height.max(180);
-        // Compute a single uniform scale so the FBO ALWAYS matches the video's exact aspect ratio
-        // (eliminating stretching and internal mpv letterboxing black bars).
-        let scale = ((max_w.max(320) as f64 / raw_w as f64)
-            .min(max_h.max(180) as f64 / raw_h as f64))
-        .clamp(0.1, 1.0);
-        let desired_w = ((raw_w as f64 * scale).round() as u32).clamp(320.min(raw_w), raw_w);
-        let desired_h = (((desired_w as f64) * (raw_h as f64) / (raw_w as f64)).round() as u32)
-            .clamp(180.min(raw_h), raw_h);
-
-        let cur_aspect_mismatch = self.tex_size.0 == 0
-            || self.tex_size.1 == 0
-            || ((self.tex_size.0 as f64 / self.tex_size.1 as f64)
-                - (raw_w as f64 / raw_h as f64))
-                .abs()
-                > 0.01;
-        let width_diff = (desired_w as i32 - self.tex_size.0 as i32).abs();
-        let (target_w, target_h) = if cur_aspect_mismatch
-            || width_diff >= 48
-            || (desired_w == raw_w && self.tex_size.0 != raw_w)
-        {
-            (desired_w, desired_h)
-        } else {
+    pub fn render_if_needed(&mut self, gl: &glow::Context, pixelated: bool) {
+        // Only source dimensions determine storage. Keep the current allocation
+        // while metadata is incomplete, even during a viewport or zoom change.
+        let (w, h) = (self.meta.width, self.meta.height);
+        let (target_w, target_h) = if w == 0 || h == 0 {
             self.tex_size
+        } else {
+            let scale = 4096.0 / f64::from(w.max(h).max(4096));
+            let scaled = |n: u32| ((f64::from(n) * scale).round() as u32).max(1);
+            (scaled(w), scaled(h))
         };
-
-        let prev_size = self.tex_size;
         self.resize_fbo(gl, target_w, target_h, pixelated);
-        let resized = self.tex_size != prev_size;
 
+        // Allocation invalidates frame_ready. Even a paused video must render
+        // once before the new storage can be sampled by egui.
         let flagged = self.wake.dirty_render.swap(false, Ordering::AcqRel);
         unsafe {
             let flags = (self.api.render_context_update)(self.render_ctx);
-            if !resized && !flagged && (flags & MPV_RENDER_UPDATE_FRAME) == 0 {
+            if self.frame_ready && !flagged && (flags & MPV_RENDER_UPDATE_FRAME) == 0 {
                 self.flush_seek();
                 return;
             }
@@ -726,6 +710,11 @@ impl GlMpvPlayer {
             ];
 
             let rc = (self.api.render_context_render)(self.render_ctx, params.as_mut_ptr());
+            if rc >= 0 {
+                self.frame_ready = true;
+            } else if !self.frame_ready {
+                self.wake.egui_ctx.request_repaint_after(std::time::Duration::from_millis(33));
+            }
             (self.api.render_context_report_swap)(self.render_ctx);
 
             // Restore clean GL bindings so egui_glow's subsequent pass is unaffected

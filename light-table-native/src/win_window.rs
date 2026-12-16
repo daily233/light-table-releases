@@ -152,19 +152,18 @@ impl WinWindowController {
                         self.normal_rect = Some(cur);
                     }
                 }
-                self.fullscreen = true;
                 if let Some((mon, _)) = win32::query_monitor_rects(hwnd) {
-                    let egui_ctx = ctx.clone();
-                    std::thread::spawn(move || {
-                        std::thread::sleep(Duration::from_millis(10));
+                    if !self.maximized {
                         win32::set_shadow(hwnd, false);
-                        win32::apply_fullscreen_rect(hwnd, mon);
-                        egui_ctx.request_repaint();
-                    });
+                    }
+                    self.fullscreen = win32::apply_fullscreen_rect(hwnd, mon);
+                    if !self.fullscreen && !self.maximized {
+                        win32::set_shadow(hwnd, true);
+                    }
+                    ctx.request_repaint();
                     return;
                 }
             } else {
-                self.fullscreen = false;
                 let restore_target = if self.maximized {
                     win32::query_monitor_rects(hwnd).map(|(_, work)| work)
                 } else {
@@ -179,13 +178,13 @@ impl WinWindowController {
                 };
                 let want_shadow = !self.maximized;
                 if let Some(rect) = restore_target {
-                    let egui_ctx = ctx.clone();
-                    std::thread::spawn(move || {
-                        std::thread::sleep(Duration::from_millis(10));
-                        win32::set_shadow(hwnd, want_shadow);
-                        win32::apply_normal_rect(hwnd, rect);
-                        egui_ctx.request_repaint();
-                    });
+                    if win32::apply_normal_rect(hwnd, rect) {
+                        self.fullscreen = false;
+                        if want_shadow {
+                            win32::set_shadow(hwnd, true);
+                        }
+                    }
+                    ctx.request_repaint();
                     return;
                 }
             }
@@ -212,27 +211,22 @@ impl WinWindowController {
                 if let Some(cur) = win32::get_window_rect(hwnd) {
                     self.normal_rect = Some(cur);
                 }
-                self.maximized = true;
                 if let Some((_, work)) = win32::query_monitor_rects(hwnd) {
-                    let egui_ctx = ctx.clone();
-                    std::thread::spawn(move || {
-                        std::thread::sleep(Duration::from_millis(10));
-                        win32::set_shadow(hwnd, false);
-                        win32::apply_rect(hwnd, work, false);
-                        egui_ctx.request_repaint();
-                    });
+                    win32::set_shadow(hwnd, false);
+                    self.maximized = win32::apply_rect(hwnd, work, false);
+                    if !self.maximized {
+                        win32::set_shadow(hwnd, true);
+                    }
+                    ctx.request_repaint();
                     return;
                 }
             } else {
-                self.maximized = false;
                 if let Some(rect) = self.normal_rect {
-                    let egui_ctx = ctx.clone();
-                    std::thread::spawn(move || {
-                        std::thread::sleep(Duration::from_millis(10));
+                    if win32::apply_rect(hwnd, rect, false) {
+                        self.maximized = false;
                         win32::set_shadow(hwnd, true);
-                        win32::apply_rect(hwnd, rect, false);
-                        egui_ctx.request_repaint();
-                    });
+                    }
+                    ctx.request_repaint();
                     return;
                 }
             }
@@ -326,7 +320,7 @@ mod win32 {
     const MONITOR_DEFAULTTONEAREST: u32 = 2;
     const HWND_TOP: isize = 0;
     const SWP_NOZORDER: u32 = 0x0004;
-    const SWP_FRAMECHANGED: u32 = 0x0020;
+    const SWP_NOCOPYBITS: u32 = 0x0100;
     const SWP_SHOWWINDOW: u32 = 0x0040;
     const SW_MINIMIZE: i32 = 6;
     const WM_NCLBUTTONDOWN: u32 = 0x00A1;
@@ -449,14 +443,14 @@ mod win32 {
         }
     }
 
-    pub fn apply_rect(hwnd: isize, rect: WinRect, top_z: bool) {
+    pub fn apply_rect(hwnd: isize, rect: WinRect, top_z: bool) -> bool {
         unsafe {
             let flags = if top_z {
-                SWP_FRAMECHANGED | SWP_SHOWWINDOW
+                SWP_NOCOPYBITS | SWP_SHOWWINDOW
             } else {
-                SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW
+                SWP_NOZORDER | SWP_NOCOPYBITS | SWP_SHOWWINDOW
             };
-            let _ = SetWindowPos(
+            SetWindowPos(
                 hwnd,
                 HWND_TOP,
                 rect.left,
@@ -464,37 +458,37 @@ mod win32 {
                 rect.width(),
                 rect.height(),
                 flags,
-            );
+            ) != 0
         }
     }
 
-    pub fn apply_fullscreen_rect(hwnd: isize, rect: WinRect) {
+    pub fn apply_fullscreen_rect(hwnd: isize, rect: WinRect) -> bool {
         const HWND_TOPMOST: isize = -1;
         unsafe {
-            let _ = SetWindowPos(
+            SetWindowPos(
                 hwnd,
                 HWND_TOPMOST,
                 rect.left,
                 rect.top,
                 rect.width(),
                 rect.height(),
-                SWP_FRAMECHANGED | SWP_SHOWWINDOW,
-            );
+                SWP_NOCOPYBITS | SWP_SHOWWINDOW,
+            ) != 0
         }
     }
 
-    pub fn apply_normal_rect(hwnd: isize, rect: WinRect) {
+    pub fn apply_normal_rect(hwnd: isize, rect: WinRect) -> bool {
         const HWND_NOTOPMOST: isize = -2;
         unsafe {
-            let _ = SetWindowPos(
+            SetWindowPos(
                 hwnd,
                 HWND_NOTOPMOST,
                 rect.left,
                 rect.top,
                 rect.width(),
                 rect.height(),
-                SWP_FRAMECHANGED | SWP_SHOWWINDOW,
-            );
+                SWP_NOCOPYBITS | SWP_SHOWWINDOW,
+            ) != 0
         }
     }
 

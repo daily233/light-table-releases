@@ -30,6 +30,13 @@ const FPS_OPTIONS: &[f64] = &[12.0, 15.0, 23.976, 24.0, 25.0, 29.97, 30.0, 50.0,
 
 const CHANGELOG_ENTRIES: &[(&str, &[&str])] = &[
     (
+        "v2.4.9",
+        &[
+            "同步全屏切换与窗口调整，减少进出全屏时画面连跳和边框闪烁",
+            "主视频与对比视频按原始比例保持稳定的渲染尺寸，避免缩放窗口时反复清空纹理",
+        ],
+    ),
+    (
         "v2.4.8",
         &[
             "进度条、胶片条和画布快拖时预览关键帧，慢拖和 Shift 微调保持精确，停顿约 90 毫秒或松手时自动对准目标帧",
@@ -1660,14 +1667,12 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
         }
         if toggle_fs {
             self.win_ctrl.toggle_fullscreen(ctx);
-            self.fullscreen = self.win_ctrl.fullscreen;
         }
         if escape {
             if self.popover != OpenPopover::None {
                 self.popover = OpenPopover::None;
             } else if self.win_ctrl.fullscreen {
                 self.win_ctrl.set_fullscreen(ctx, false);
-                self.fullscreen = false;
             }
         }
     }
@@ -1738,7 +1743,6 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
     fn tick_updates(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
         self.win_ctrl.ensure_hwnd(frame);
         self.win_ctrl.ensure_initial_fit(ctx);
-        self.fullscreen = self.win_ctrl.fullscreen;
 
         if let Some(at) = self.pending_start_drag_at {
             if Instant::now() >= at {
@@ -1943,10 +1947,7 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
                 }
             }
             if let (Some(mpv), Some(gl)) = (&mut self.mpv_main, &self.gl) {
-                let ppp = ctx.pixels_per_point().max(1.0);
-                let max_w = (self.gate_size.x * ppp * self.zoom).ceil().max(320.0) as u32;
-                let max_h = (self.gate_size.y * ppp * self.zoom).ceil().max(180.0) as u32;
-                mpv.render_if_needed(gl, pixelated, max_w, max_h);
+                mpv.render_if_needed(gl, pixelated);
             }
         }
         if let Some(msg) = toast_to_show {
@@ -1989,10 +1990,7 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
             }
             if self.compare_mode != CompareMode::Off {
                 if let Some(gl) = &self.gl {
-                    let ppp = ctx.pixels_per_point().max(1.0);
-                    let max_w = (self.gate_size.x * ppp * self.zoom).ceil().max(320.0) as u32;
-                    let max_h = (self.gate_size.y * ppp * self.zoom).ceil().max(180.0) as u32;
-                    cmp.render_if_needed(gl, pixelated, max_w, max_h);
+                    cmp.render_if_needed(gl, pixelated);
                 }
             }
         }
@@ -2332,7 +2330,6 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
                 occupied_rects.push(fs_resp.rect);
                 if fs_resp.clicked() {
                     self.win_ctrl.toggle_fullscreen(ui.ctx());
-                    self.fullscreen = self.win_ctrl.fullscreen;
                 }
 
                 let min_resp = win_chrome_button(ui, "min").on_hover_text("最小化");
@@ -3180,7 +3177,6 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
         let fs_w = if self.fullscreen { 64.0 } else { 46.0 };
         if transport_text_btn(&mut right_ui, fs_label, fs_w, true, self.fullscreen).clicked() {
             self.win_ctrl.toggle_fullscreen(right_ui.ctx());
-            self.fullscreen = self.win_ctrl.fullscreen;
         }
         if transport_text_btn(&mut right_ui, "适应", 44.0, enabled, false).clicked() {
             self.reset_view();
@@ -5108,6 +5104,9 @@ impl eframe::App for LightTableApp {
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // Egui has already captured this frame's viewport. Keep its layout
+        // consistent even if a shortcut or a panel button resizes the HWND.
+        self.fullscreen = self.win_ctrl.fullscreen;
         self.handle_shortcuts(&ctx);
         self.handle_global_wheel_volume(&ctx);
         self.tick_updates(&ctx, frame);
