@@ -139,6 +139,13 @@ impl WinWindowController {
         }
     }
 
+    pub fn sync_fullscreen(&mut self) {
+        #[cfg(target_os = "windows")]
+        if let Some(applied) = win32::take_resize_result() {
+            self.fullscreen = applied;
+        }
+    }
+
     pub fn set_fullscreen(&mut self, ctx: &Context, enable: bool) {
         if self.fullscreen == enable {
             return;
@@ -153,12 +160,8 @@ impl WinWindowController {
                     }
                 }
                 if let Some((mon, _)) = win32::query_monitor_rects(hwnd) {
-                    if !self.maximized {
-                        win32::set_shadow(hwnd, false);
-                    }
-                    self.fullscreen = win32::apply_fullscreen_rect(hwnd, mon);
-                    if !self.fullscreen && !self.maximized {
-                        win32::set_shadow(hwnd, true);
+                    if win32::post_resize(hwnd, mon, true) {
+                        self.fullscreen = true;
                     }
                     ctx.request_repaint();
                     return;
@@ -176,13 +179,9 @@ impl WinWindowController {
                         })
                     })
                 };
-                let want_shadow = !self.maximized;
                 if let Some(rect) = restore_target {
-                    if win32::apply_normal_rect(hwnd, rect) {
+                    if win32::post_resize(hwnd, rect, false) {
                         self.fullscreen = false;
-                        if want_shadow {
-                            win32::set_shadow(hwnd, true);
-                        }
                     }
                     ctx.request_repaint();
                     return;
@@ -320,7 +319,6 @@ mod win32 {
     const MONITOR_DEFAULTTONEAREST: u32 = 2;
     const HWND_TOP: isize = 0;
     const SWP_NOZORDER: u32 = 0x0004;
-    const SWP_NOCOPYBITS: u32 = 0x0100;
     const SWP_SHOWWINDOW: u32 = 0x0040;
     const SW_MINIMIZE: i32 = 6;
     const WM_NCLBUTTONDOWN: u32 = 0x00A1;
@@ -386,6 +384,7 @@ mod win32 {
         ) -> i32;
         fn ShowWindowAsync(hwnd: isize, n_cmd_show: i32) -> i32;
         fn ReleaseCapture() -> i32;
+        fn InvalidateRect(hwnd: isize, rect: *const RECT, erase: i32) -> i32;
         fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
     }
 
@@ -446,9 +445,9 @@ mod win32 {
     pub fn apply_rect(hwnd: isize, rect: WinRect, top_z: bool) -> bool {
         unsafe {
             let flags = if top_z {
-                SWP_NOCOPYBITS | SWP_SHOWWINDOW
+                SWP_SHOWWINDOW
             } else {
-                SWP_NOZORDER | SWP_NOCOPYBITS | SWP_SHOWWINDOW
+                SWP_NOZORDER | SWP_SHOWWINDOW
             };
             SetWindowPos(
                 hwnd,
@@ -462,33 +461,66 @@ mod win32 {
         }
     }
 
-    pub fn apply_fullscreen_rect(hwnd: isize, rect: WinRect) -> bool {
-        const HWND_TOPMOST: isize = -1;
-        unsafe {
-            SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                rect.left,
-                rect.top,
-                rect.width(),
-                rect.height(),
-                SWP_NOCOPYBITS | SWP_SHOWWINDOW,
-            ) != 0
-        }
+    const WM_APPLY_FULLSCREEN: u32 = 0x8000 + 0x4C54;
+
+    // The controller and WndProc run on the same UI thread. Coalesce rapid
+    // toggles without passing pointers through the window message queue.
+    thread_local! {
+        static PENDING: std::cell::Cell<Option<(isize, WinRect, bool)>> = const { std::cell::Cell::new(None) };
+        static APPLIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static RESULT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     }
 
-    pub fn apply_normal_rect(hwnd: isize, rect: WinRect) -> bool {
+    pub fn take_resize_result() -> Option<bool> {
+        RESULT.with(|result| result.take())
+    }
+
+    pub fn post_resize(hwnd: isize, rect: WinRect, enable: bool) -> bool {
+        ensure_idle_mouse_hook(hwnd);
+        if IDLE_ORIG_WNDPROC.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
+        PENDING.with(|pending| {
+            if pending.get().is_none()
+                && unsafe { PostMessageW(hwnd, WM_APPLY_FULLSCREEN, 0, 0) } == 0
+            {
+                return false;
+            }
+            pending.set(Some((hwnd, rect, enable)));
+            true
+        })
+    }
+
+    fn apply_pending_resize(hwnd: isize) {
+        const HWND_TOPMOST: isize = -1;
         const HWND_NOTOPMOST: isize = -2;
-        unsafe {
+        let Some((target, rect, enable)) = PENDING.with(|pending| pending.take()) else {
+            return;
+        };
+        if target != hwnd {
+            return;
+        }
+        // Avoid an exact monitor match that can trigger WGL direct presentation.
+        let height = rect.height() + if enable { 1 } else { 0 };
+        let ok = unsafe {
             SetWindowPos(
                 hwnd,
-                HWND_NOTOPMOST,
+                if enable { HWND_TOPMOST } else { HWND_NOTOPMOST },
                 rect.left,
                 rect.top,
                 rect.width(),
-                rect.height(),
-                SWP_NOCOPYBITS | SWP_SHOWWINDOW,
+                height,
+                SWP_SHOWWINDOW,
             ) != 0
+        };
+        APPLIED.with(|state| {
+            if ok {
+                state.set(enable);
+            }
+            RESULT.with(|result| result.set(Some(state.get())));
+        });
+        unsafe {
+            InvalidateRect(hwnd, std::ptr::null(), 0);
         }
     }
 
@@ -629,6 +661,15 @@ mod win32 {
         wparam: usize,
         lparam: isize,
     ) -> isize {
+        const WM_ERASEBKGND: u32 = 0x0014;
+        if msg == WM_ERASEBKGND {
+            return 1;
+        }
+        if msg == WM_APPLY_FULLSCREEN {
+            apply_pending_resize(hwnd);
+            return 0;
+        }
+
         const WM_MOUSEMOVE: u32 = 0x0200;
         const WM_INPUT: u32 = 0x00FF;
         const WM_LBUTTONDOWN: u32 = 0x0201;

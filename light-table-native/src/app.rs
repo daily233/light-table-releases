@@ -30,6 +30,13 @@ const FPS_OPTIONS: &[f64] = &[12.0, 15.0, 23.976, 24.0, 25.0, 29.97, 30.0, 50.0,
 
 const CHANGELOG_ENTRIES: &[(&str, &[&str])] = &[
     (
+        "v2.4.10",
+        &[
+            "在帧间切换 Windows 全屏窗口，保留原画面并减少 OpenGL 进出全屏时的黑闪",
+            "精简右下角时间码，点击仍可切换到独立帧数模式",
+        ],
+    ),
+    (
         "v2.4.9",
         &[
             "同步全屏切换与窗口调整，减少进出全屏时画面连跳和边框闪烁",
@@ -2885,11 +2892,7 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
         let available = (right_x - tl_rect.right() - 14.0).max(1.0);
         let layout = |text: String, size| ui.painter().layout_no_wrap(
             text, FontId::new(size, FontFamily::Monospace), ACCENT);
-        let label = if matches!(self.timecode_mode, TimecodeMode::Frames) {
-            format!("{tc} / {duration}")
-        } else {
-            format!("{tc}  /  {duration}    {current:03} / {count:03}")
-        };
+        let label = format!("{tc} / {duration}");
         let mut tc_galley = layout(label, 12.0);
         if tc_galley.size().x > available {
             tc_galley = layout(format!("{tc} / {duration}"), 11.5);
@@ -5106,6 +5109,7 @@ impl eframe::App for LightTableApp {
         let ctx = ui.ctx().clone();
         // Egui has already captured this frame's viewport. Keep its layout
         // consistent even if a shortcut or a panel button resizes the HWND.
+        self.win_ctrl.sync_fullscreen();
         self.fullscreen = self.win_ctrl.fullscreen;
         self.handle_shortcuts(&ctx);
         self.handle_global_wheel_volume(&ctx);
