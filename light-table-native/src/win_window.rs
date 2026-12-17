@@ -74,6 +74,23 @@ impl WinWindowController {
         self.hwnd
     }
 
+    pub fn cursor_client_pos(&self, ctx: &Context) -> Option<egui::Pos2> {
+        #[cfg(target_os = "windows")]
+        if let Some((x, y)) = self.hwnd.and_then(win32::cursor_client_pos) {
+            let ppp = ctx.pixels_per_point();
+            return Some(egui::pos2(x as f32 / ppp, y as f32 / ppp));
+        }
+        ctx.input(|i| i.pointer.hover_pos().or(i.pointer.latest_pos()))
+    }
+
+    fn sync_resize_guard(&self) {
+        #[cfg(target_os = "windows")]
+        win32::BLOCK_EDGE_RESIZE.store(
+            self.maximized || self.fullscreen,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
     /// Throttles idle (no-button-down) `WM_MOUSEMOVE` events inside the center canvas rect
     /// so hovering/wiggling the mouse over a paused video doesn't force 120-240Hz OpenGL redraws.
     pub fn set_idle_mouse_throttle(
@@ -143,6 +160,7 @@ impl WinWindowController {
         #[cfg(target_os = "windows")]
         if let Some(applied) = win32::take_resize_result() {
             self.fullscreen = applied;
+            self.sync_resize_guard();
         }
     }
 
@@ -162,6 +180,7 @@ impl WinWindowController {
                 if let Some((mon, _)) = win32::query_monitor_rects(hwnd) {
                     if win32::post_resize(hwnd, mon, true) {
                         self.fullscreen = true;
+                        self.sync_resize_guard();
                     }
                     ctx.request_repaint();
                     return;
@@ -182,6 +201,7 @@ impl WinWindowController {
                 if let Some(rect) = restore_target {
                     if win32::post_resize(hwnd, rect, false) {
                         self.fullscreen = false;
+                        self.sync_resize_guard();
                     }
                     ctx.request_repaint();
                     return;
@@ -190,6 +210,7 @@ impl WinWindowController {
         }
 
         self.fullscreen = enable;
+        self.sync_resize_guard();
         ctx.send_viewport_cmd(ViewportCommand::Fullscreen(enable));
     }
 
@@ -213,6 +234,7 @@ impl WinWindowController {
                 if let Some((_, work)) = win32::query_monitor_rects(hwnd) {
                     win32::set_shadow(hwnd, false);
                     self.maximized = win32::apply_rect(hwnd, work, false);
+                    self.sync_resize_guard();
                     if !self.maximized {
                         win32::set_shadow(hwnd, true);
                     }
@@ -223,6 +245,7 @@ impl WinWindowController {
                 if let Some(rect) = self.normal_rect {
                     if win32::apply_rect(hwnd, rect, false) {
                         self.maximized = false;
+                        self.sync_resize_guard();
                         win32::set_shadow(hwnd, true);
                     }
                     ctx.request_repaint();
@@ -232,6 +255,7 @@ impl WinWindowController {
         }
 
         self.maximized = !self.maximized;
+        self.sync_resize_guard();
         ctx.send_viewport_cmd(ViewportCommand::Maximized(self.maximized));
     }
 
@@ -251,6 +275,7 @@ impl WinWindowController {
             return false;
         }
         self.maximized = false;
+        self.sync_resize_guard();
 
         #[cfg(target_os = "windows")]
         if let Some(hwnd) = self.hwnd {
@@ -371,6 +396,7 @@ mod win32 {
     extern "system" {
         fn GetWindowRect(hwnd: isize, lp_rect: *mut RECT) -> i32;
         fn GetCursorPos(lp_point: *mut POINT) -> i32;
+        fn ScreenToClient(hwnd: isize, point: *mut POINT) -> i32;
         fn MonitorFromWindow(hwnd: isize, dw_flags: u32) -> isize;
         fn GetMonitorInfoW(hmonitor: isize, lpmi: *mut MONITORINFO) -> i32;
         fn SetWindowPos(
@@ -391,6 +417,16 @@ mod win32 {
     #[link(name = "dwmapi")]
     extern "system" {
         fn DwmExtendFrameIntoClientArea(hwnd: isize, p_mar_inset: *const MARGINS) -> i32;
+    }
+
+    pub fn cursor_client_pos(hwnd: isize) -> Option<(i32, i32)> {
+        let mut pt = POINT::default();
+        unsafe {
+            if GetCursorPos(&mut pt) == 0 || ScreenToClient(hwnd, &mut pt) == 0 {
+                return None;
+            }
+        }
+        Some((pt.x, pt.y))
     }
 
     pub fn get_cursor_pos() -> Option<(i32, i32)> {
@@ -628,6 +664,7 @@ mod win32 {
 
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU64, Ordering};
 
+    pub(super) static BLOCK_EDGE_RESIZE: AtomicBool = AtomicBool::new(false);
     static IDLE_ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
     static IDLE_THROTTLE_ON: AtomicBool = AtomicBool::new(false);
     static IDLE_WAS_SWALLOWED: AtomicBool = AtomicBool::new(false);
@@ -724,7 +761,16 @@ mod win32 {
         }
 
         if orig != 0 {
-            CallWindowProcW(orig, hwnd, msg, wparam, lparam)
+            let result = CallWindowProcW(orig, hwnd, msg, wparam, lparam);
+            const WM_NCHITTEST: u32 = 0x0084;
+            const HTCLIENT: isize = 1;
+            // Manual maximize leaves IsZoomed false. Only override HTLEFT..HTBOTTOMRIGHT.
+            if msg == WM_NCHITTEST && (10..=17).contains(&result)
+                && BLOCK_EDGE_RESIZE.load(Ordering::Relaxed)
+            {
+                return HTCLIENT;
+            }
+            result
         } else {
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }

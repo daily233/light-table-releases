@@ -30,6 +30,13 @@ const FPS_OPTIONS: &[f64] = &[12.0, 15.0, 23.976, 24.0, 25.0, 29.97, 30.0, 50.0,
 
 const CHANGELOG_ENTRIES: &[(&str, &[&str])] = &[
     (
+        "v2.4.11",
+        &[
+            "并排、划像和叠加对比时，可将视频、图片或序列帧拖到 A 屏或 B 屏，悬停时高亮目标屏",
+            "修复 Windows 最大化或全屏时仍能从窗口边缘拖动缩放的问题",
+        ],
+    ),
+    (
         "v2.4.10",
         &[
             "在帧间切换 Windows 全屏窗口，保留原画面并减少 OpenGL 进出全屏时的黑闪",
@@ -362,6 +369,12 @@ enum CompareMode {
     Onion,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DropSide {
+    A,
+    B,
+}
+
 impl CompareMode {
     fn label(self) -> &'static str {
         match self {
@@ -436,6 +449,7 @@ pub struct LightTableApp {
     compare_index: usize,
     compare_playing: bool,
     compare_sync: bool,
+    compare_drop_rects: Option<(Rect, Rect)>,
     wipe_ratio: f32,
     onion_alpha: f32,
 
@@ -554,6 +568,7 @@ impl LightTableApp {
             compare_index: 0,
             compare_playing: false,
             compare_sync: true,
+            compare_drop_rects: None,
             wipe_ratio: 0.5,
             onion_alpha: 0.5,
             popover: OpenPopover::None,
@@ -1115,10 +1130,18 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
     }
 
     fn load_video_paths(&mut self, ctx: &Context, paths: Vec<PathBuf>) {
+        self.import_videos(ctx, paths, None);
+    }
+
+    fn import_videos(&mut self, ctx: &Context, paths: Vec<PathBuf>, side: Option<DropSide>) {
         if paths.is_empty() {
             return;
         }
-        if self.mpv_main.is_none() {
+        if side == Some(DropSide::B) && self.mpv_compare.is_none() {
+            self.show_toast("B 屏视频解码器未就绪");
+            return;
+        }
+        if side != Some(DropSide::B) && self.mpv_main.is_none() {
             let msg = self
                 .mpv_init_error
                 .clone()
@@ -1139,7 +1162,9 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
             if first_new_id.is_none() {
                 first_new_id = Some(id);
             }
-            if self.library.len() >= MAX_LIBRARY {
+            if side.is_some() {
+                self.make_compare_room(first_new_id);
+            } else if self.library.len() >= MAX_LIBRARY {
                 let remove_idx = if self.library.first().map(|e| Some(e.id)) == Some(self.active_id)
                 {
                     1.min(self.library.len() - 1)
@@ -1154,7 +1179,11 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
         }
         self.persist_settings();
         if let Some(id) = first_new_id {
-            self.activate_entry_with_options(id, true, false);
+            if let Some(side) = side {
+                self.assign_drop(id, side);
+            } else {
+                self.activate_entry_with_options(id, true, false);
+            }
         }
         if count > 1 {
             self.show_toast(format!("已添加 {count} 个视频到播放列表"));
@@ -1208,19 +1237,71 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
         }
     }
 
+    // Protect both current sources and the first item of a multi-file drop.
+    fn make_compare_room(&mut self, first: Option<u64>) {
+        if self.library.len() >= MAX_LIBRARY {
+            if let Some(i) = self.library.iter().position(|entry| {
+                let id = Some(entry.id);
+                id != self.active_id && id != self.compare_id && id != first
+            }) {
+                self.library.remove(i);
+            }
+        }
+    }
+
+    fn assign_drop(&mut self, id: u64, side: DropSide) {
+        match side {
+            DropSide::A => self.activate_entry_with_options(id, true, false),
+            DropSide::B => self.select_compare_entry(Some(id)),
+        }
+        if self.compare_sync {
+            self.sync_compare_to_frame(self.index);
+        }
+    }
+
+    fn drop_target(&self, ctx: &Context) -> Option<(DropSide, Rect)> {
+        if self.compare_mode == CompareMode::Off {
+            return None;
+        }
+        let (a, b) = self.compare_drop_rects?;
+        let pos = self.win_ctrl.cursor_client_pos(ctx)?;
+        Some(if pos.x >= (a.right() + b.left()) * 0.5 {
+            (DropSide::B, b)
+        } else {
+            (DropSide::A, a)
+        })
+    }
+
     fn ingest_dropped_paths(&mut self, ctx: &Context, paths: &[PathBuf]) {
+        self.import_paths(ctx, paths, None);
+    }
+
+    fn import_paths(&mut self, ctx: &Context, paths: &[PathBuf], side: Option<DropSide>) {
         let scan = scan_paths(paths);
         if !scan.videos.is_empty() {
-            self.load_video_paths(ctx, scan.videos);
+            self.import_videos(ctx, scan.videos, side);
             return;
         }
-        if !scan.audios.is_empty() {
+        if !scan.audios.is_empty() && (side.is_none() || scan.images.is_empty()) {
             self.load_audio_paths(ctx, scan.audios);
             return;
         }
         if !scan.images.is_empty() {
             let label = format!("拖入 · {} 帧", scan.images.len());
-            self.load_sequence_paths(ctx, scan.images, label);
+            if let Some(side) = side {
+                let id = self.next_id;
+                match MediaEntry::new_sequence(id, scan.images, label, ctx.clone()) {
+                    Ok(entry) => {
+                        self.next_id += 1;
+                        self.make_compare_room(None);
+                        self.library.push(entry);
+                        self.assign_drop(id, side);
+                    }
+                    Err(err) => self.show_toast(err),
+                }
+            } else {
+                self.load_sequence_paths(ctx, scan.images, label);
+            }
             return;
         }
         self.show_toast("这个位置没有可读取的视频、音频或图片");
@@ -1841,7 +1922,8 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
                 .collect()
         });
         if !dropped.is_empty() {
-            self.ingest_dropped_paths(ctx, &dropped);
+            let side = self.drop_target(ctx).map(|(side, _)| side);
+            self.import_paths(ctx, &dropped, side);
         }
 
         let pixelated = self.zoom >= 4.0;
@@ -1981,6 +2063,14 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
                             entry.fps = meta.fps;
                             entry.duration = meta.duration;
                             entry.count = meta.frame_count;
+                            // Only now are B's actual frame count and frame rate available.
+                            if self.compare_sync && self.compare_mode != CompareMode::Off {
+                                self.compare_index = self.index.min(entry.count.saturating_sub(1));
+                                cmp.seek_seconds(self.compare_index as f64 / entry.fps.max(1.0));
+                                if self.playing {
+                                    cmp.play();
+                                }
+                            }
                         }
                     }
                     MpvEventOut::TimePos(t) => {
@@ -2057,7 +2147,7 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
     }
 
     fn paint_resize_edges(&self, ctx: &Context) {
-        if self.fullscreen || self.win_ctrl.maximized {
+        if self.fullscreen || self.win_ctrl.fullscreen || self.win_ctrl.maximized {
             return;
         }
         let rect = ctx.content_rect();
@@ -3309,6 +3399,7 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
     }
 
     fn ui_stage(&mut self, ui: &mut Ui) {
+        self.compare_drop_rects = None;
         let stage_rect = ui.max_rect();
         self.last_stage_size = stage_rect.size();
         ui.painter().rect_filled(stage_rect, 0.0, INK);
@@ -3336,6 +3427,7 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
                 pos2(work_rect.left() + half_w + gap, work_rect.top()),
                 vec2(half_w, work_rect.height()),
             );
+            self.compare_drop_rects = Some((left_stage, right_stage));
             self.paint_single_gate(
                 ui,
                 left_stage,
@@ -3944,6 +4036,17 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
             .map(|e| e.width.max(1) as f32 / e.height.max(1) as f32)
             .unwrap_or(16.0 / 9.0);
         let gate_rect = Self::compute_gate_rect(stage_rect, aspect, self.fullscreen);
+        if matches!(self.compare_mode, CompareMode::Wipe | CompareMode::Onion) {
+            let split = if self.compare_mode == CompareMode::Wipe {
+                gate_rect.left() + gate_rect.width() * self.wipe_ratio
+            } else {
+                stage_rect.center().x
+            };
+            self.compare_drop_rects = Some((
+                Rect::from_min_max(stage_rect.min, pos2(split, stage_rect.bottom())),
+                Rect::from_min_max(pos2(split, stage_rect.top()), stage_rect.max),
+            ));
+        }
         self.gate_size = gate_rect.size();
         self.pan = Self::clamp_pan(self.zoom, self.pan, self.gate_size);
 
@@ -5049,19 +5152,29 @@ Remove-Item -LiteralPath $env:LT_CLIP_PNG -Force -ErrorAction SilentlyContinue
         // Drag-hover full window highlight
         let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
         if hovering_files {
-            let screen = ctx.content_rect();
+            let (screen, label, inset, border_width) = if self.compare_mode != CompareMode::Off {
+                // OLE can suppress mouse moves, so keep sampling even when paused.
+                ctx.request_repaint_after(Duration::from_millis(16));
+                match self.drop_target(ctx) {
+                    Some((DropSide::A, rect)) => (rect, "松手载入 A 屏", 2.0, 3.0),
+                    Some((DropSide::B, rect)) => (rect, "松手载入 B 屏", 2.0, 3.0),
+                    None => (ctx.content_rect(), "松手导入素材", 18.0, 1.5),
+                }
+            } else {
+                (ctx.content_rect(), "松手导入视频、序列帧或文件夹", 18.0, 1.5)
+            };
             let fg = ctx.layer_painter(egui::LayerId::new(Order::Foreground, Id::new("drop_mask")));
             fg.rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(10, 10, 9, 210));
             fg.rect_stroke(
-                screen.shrink(18.0),
+                screen.shrink(inset),
                 0.0,
-                Stroke::new(1.5, ACCENT),
+                Stroke::new(border_width, ACCENT),
                 StrokeKind::Inside,
             );
             fg.text(
                 screen.center(),
                 Align2::CENTER_CENTER,
-                "松手导入视频、序列帧或文件夹",
+                label,
                 FontId::new(16.0, FontFamily::Proportional),
                 PAPER,
             );
